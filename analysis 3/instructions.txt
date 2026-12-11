@@ -1,0 +1,30 @@
+Create an R Markdown file (SCZ_pathway_analysis.Rmd) that reads the supplementary Excel file in this folder and produces pathway visualizations for schizophrenia candidate SNPs. Render it to HTML when done.
+
+Context:
+- Table S25 = motifbreakR candidate SNPs (383 SNPs, 86 loci)
+- Table S26 = CARMA causal SNPs (6 SNPs, PIP >= 0.8)
+- Table S27 = SNPs associated with gene expression (eQTL, single-cell data)
+- Table S28 = SNPs within scCREs
+
+Steps:
+1. Inspect every sheet first (sheet names, headers, dimensions) and print a summary. Do not assume column names; identify the SNP ID, gene, locus and PIP columns yourself and state what you chose. Skip header/title rows if present.
+2. Build a SNP-to-gene table. Priority: (a) gene assigned in the tables (S27 eQTL genes), (b) any gene/nearest-gene column in S25/S26. If neither exists, tell me and stop rather than guessing. Record which source each mapping came from.
+3. Define two gene sets: all motifbreakR genes, and CARMA genes (flagged "causal"). Handle genes that appear in both.
+4. Run enrichment with clusterProfiler (GO BP, plus Reactome via ReactomePA), org.Hs.eg.db, BH-adjusted p < 0.05. Use all genes mapped from S25-S27 as the foreground, and state the background used. If the CARMA set is too small for enrichment, annotate the 6 genes with their GO/Reactome terms directly instead.
+5. Plots (ggplot2/enrichplot, colorblind-safe palette, CARMA genes always highlighted in a distinct color):
+   - Dot plot of top 15 enriched terms (gene ratio, size = count, color = adj. p)
+   - Gene-concept network (cnetplot) for the CARMA genes and their pathways
+   - Enrichment map (emapplot) to cluster redundant terms
+   - Heatmap of genes x top pathways with a column annotation bar marking CARMA vs motifbreakR-only (ComplexHeatmap)
+   - A table of the 6 CARMA genes with SNP, PIP, locus and associated pathways
+6. Add a short "Limitations" section: SNP-to-gene mapping uncertainty, small CARMA set, and that candidates are not experimentally validated.
+
+Requirements: install missing packages automatically (CRAN and Bioconductor), set a random seed, use relative paths, save figures to ./figures as PNG and PDF, and include sessionInfo() at the end. After rendering, report any errors, the columns used, and how many SNPs mapped to genes.
+
+Add a chord plot using circlize::chordDiagram():
+- Build a binary gene x pathway matrix from the CARMA genes and their top 8-12 simplified GO BP / Reactome terms (use simplify() to remove redundant GO terms).
+- Gene sectors colored by gene; pathway sectors in neutral gray; chords colored by gene.
+- Label sectors with gene symbols and wrapped pathway names (small font, rotated outward via facing = "clockwise" and annotationTrack labels).
+- If a CARMA gene has no annotated terms, list it in a note under the plot.
+- Optional second version: include the other motifbreakR genes as faint gray sectors, with CARMA genes highlighted.
+- Save to ./figures/chord_carma.png and .pdf, and embed in the Rmd.

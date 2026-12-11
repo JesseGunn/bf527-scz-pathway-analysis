@@ -1,0 +1,251 @@
+---
+title: "527_FinalAnalysis"
+author: "Jesse Gunn Cheu"
+date: "2026-12-10"
+output: html_document
+---
+
+## Its 1030 and I just started this project...
+Im nice with it though (claude), watch this
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Import TF-binding predictions from the supplementary tables
+
+Each sheet has a title in row 1 and a blank row 2, so the header is on row 3 (`skip = 2`).
+Sheets: S4 = SNPs with disrupted TFs, S5 = motifbreakR (249 functional SNPs),
+S6 = SNP2TFBS, S7 = SEMpl.
+
+```{r load-packages, message=FALSE, warning=FALSE}
+# dplyr needs a recent rlang; update it first, before anything loads the old one
+if (!requireNamespace("rlang", quietly = TRUE) ||
+    packageVersion("rlang") < "1.1.7") {
+  if ("rlang" %in% loadedNamespaces()) {
+    stop("An old rlang is already loaded. Restart R (Session > Restart R), then re-run this chunk first.")
+  }
+  install.packages("rlang")
+}
+
+pkgs <- c("readxl", "dplyr", "tidyr", "stringr")
+
+for (pkg in pkgs) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg)
+  }
+  library(pkg, character.only = TRUE)
+}
+```
+
+```{r import-predictions, message=FALSE, warning=FALSE}
+supp_file <- "../41380_2026_3566_MOESM2_ESM.xlsx"
+
+read_supp <- function(sheet) {
+  read_excel(supp_file, sheet = sheet, skip = 2) %>%
+    dplyr::select(where(~ !all(is.na(.x)))) %>%   # drop empty trailing columns
+    filter(if_any(everything(), ~ !is.na(.x)))
+}
+
+# SNP -> nearby gene -> disrupted TFs
+s4_disrupted <- read_supp("Table S4") %>%
+  dplyr::select(1:3)
+
+# motifbreakR predictions (249 functional SNPs)
+motifbreakR_249 <- read_supp("Table S5") %>% mutate(seqMatch = str_trim(seqMatch))
+
+# SNP2TFBS: values are stored as "MATCH=4", "TF=EGR1,SP2,...", "ScoreDiff=-148,-79,..."
+snp2tfbs <- read_supp("Table S6") %>%
+  mutate(
+    n_TF      = as.integer(str_remove(`Number of TF`, "MATCH=")),
+    TF_name   = str_remove(`TF name`, "TF="),
+    ScoreDiff = str_remove(ScoreDiff, "ScoreDiff=")
+  ) %>%
+  dplyr::select(SNP = `SNP ID`, n_TF, TF_name, ScoreDiff)
+
+# one row per SNP-TF pair
+snp2tfbs_long <- snp2tfbs %>%
+  separate_rows(TF_name, ScoreDiff, sep = ",") %>%
+  mutate(ScoreDiff = as.numeric(ScoreDiff))
+
+# SEMpl: SEM scores for SNP-TF pairs (ref/alt score and their difference)
+sempl <- read_supp("Table S7") %>%
+  rename(TF = motif_alt_id)
+
+# quick sanity check
+list(
+  S4_disrupted   = dim(s4_disrupted),
+  motifbreakR249 = dim(motifbreakR_249),
+  SNP2TFBS       = dim(snp2tfbs),
+  SEMpl          = dim(sempl)
+)
+```
+
+
+## UpSet plot: SNP overlap across the 4 datasets
+
+```{r upset-plot, message=FALSE, warning=FALSE, fig.width=9, fig.height=5}
+if (!requireNamespace("UpSetR", quietly = TRUE)) install.packages("UpSetR")
+library(UpSetR)
+
+# unique SNP IDs per dataset (rows repeat per TF/motif, so collapse to SNPs)
+snp_sets <- list(
+  `S4 disrupted TFs`   = s4_disrupted[[1]],
+  `S5 motifbreakR 249` = motifbreakR_249$SNP_id,
+  `S6 SNP2TFBS`        = snp2tfbs$SNP,
+  `S7 SEMpl`           = sempl$SNP
+) %>% lapply(function(x) unique(na.omit(trimws(x))))
+
+sapply(snp_sets, length)
+
+upset(fromList(snp_sets),
+      sets = names(snp_sets), keep.order = TRUE,
+      order.by = "freq", nintersects = NA,
+      mainbar.y.label = "SNPs in intersection",
+      sets.x.label = "Unique SNPs per dataset",
+      text.scale = 1.3)
+
+# SNPs present in every dataset
+shared_snps <- Reduce(intersect, snp_sets)
+length(shared_snps)
+```
+
+## Table of SNPs present in all 4 datasets
+
+One row per SNP, summarising what each dataset says about it.
+
+```{r shared-snp-table, message=FALSE, warning=FALSE}
+collapse <- function(x) paste(sort(unique(x)), collapse = ", ")
+
+mb_sum <- motifbreakR_249 %>%
+  filter(SNP_id %in% shared_snps, !is.na(geneSymbol), geneSymbol != "NA") %>%  # drop rows with no TF name
+  group_by(SNP = SNP_id) %>%
+  summarise(motifbreakR_TFs        = collapse(geneSymbol),
+            motifbreakR_n_TFs      = n_distinct(geneSymbol),
+            motifbreakR_n_strong   = sum(effect == "strong"),
+            .groups = "drop")
+
+snp2tfbs_sum <- snp2tfbs_long %>%
+  filter(SNP %in% shared_snps) %>%
+  group_by(SNP) %>%
+  summarise(SNP2TFBS_TFs = collapse(TF_name), .groups = "drop")
+
+sempl_sum <- sempl %>%
+  filter(SNP %in% shared_snps) %>%
+  group_by(SNP) %>%
+  summarise(SEMpl_TFs = collapse(TF),
+            SEMpl_max_abs_diff = max(abs(difference), na.rm = TRUE),
+            .groups = "drop")
+
+shared_table <- s4_disrupted %>%
+  rename(SNP = 1, Nearby_Gene = 2, S4_Disrupted_TFs = 3) %>%
+  filter(SNP %in% shared_snps) %>%
+  left_join(mb_sum,       by = "SNP") %>%
+  left_join(snp2tfbs_sum, by = "SNP") %>%
+  left_join(sempl_sum,    by = "SNP") %>%
+  arrange(SNP)
+
+dim(shared_table)
+shared_table
+write.csv(shared_table, "snps_in_all_4_datasets.csv", row.names = FALSE)
+```
+
+## Merged TF background file
+
+Background = every TF that could have been called. Built from the S1 expressed-TF list plus
+the TFs reported by each tool (S4 disrupted TFs, S5 motifbreakR, S6 SNP2TFBS, S7 SEMpl).
+Names are split on `/`, `,`, `;`, `_` and `::` (e.g. `Nr1h3_Rxra`, `AHR::ARNT`) and upper-cased
+so they match HGNC symbols.
+
+```{r background-file, message=FALSE, warning=FALSE}
+for (pkg in c("BiocManager")) if (!requireNamespace(pkg, quietly = TRUE)) install.packages(pkg)
+for (pkg in c("clusterProfiler", "org.Hs.eg.db", "enrichplot")) {
+  if (!requireNamespace(pkg, quietly = TRUE)) BiocManager::install(pkg, update = FALSE, ask = FALSE)
+}
+library(clusterProfiler); library(org.Hs.eg.db); library(enrichplot); library(ggplot2)
+
+clean_tf <- function(x) {
+  x %>% na.omit() %>% as.character() %>%
+    str_split("[/,;_ ]+|::") %>% unlist() %>%
+    str_trim() %>% str_to_upper() %>% .[. != "" & . != "NA"] %>% unique()
+}
+
+s1_tfs <- clean_tf(read_supp("Table S1")$`TF name`)
+
+tf_sources <- list(
+  S1_expressed = s1_tfs,
+  S4           = clean_tf(s4_disrupted[[3]]),
+  S5_motifbreakR = clean_tf(motifbreakR_249$geneSymbol),
+  S6_SNP2TFBS  = clean_tf(snp2tfbs_long$TF_name),
+  S7_SEMpl     = clean_tf(sempl$TF)
+)
+
+# one row per TF, flag columns show which source contains it
+all_tfs <- sort(unique(unlist(tf_sources)))
+tf_background <- tibble(SYMBOL = all_tfs) %>%
+  bind_cols(as_tibble(lapply(tf_sources, function(s) all_tfs %in% s))) %>%
+  mutate(in_any_tool = S4 | S5_motifbreakR | S6_SNP2TFBS | S7_SEMpl,
+         in_all_tools = S4 & S5_motifbreakR & S6_SNP2TFBS & S7_SEMpl)
+
+# map symbols -> Entrez IDs; report what can't be mapped
+map <- bitr(tf_background$SYMBOL, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Hs.eg.db)
+tf_background <- left_join(tf_background, map, by = "SYMBOL")
+cat("TFs without an Entrez ID (dropped from GO):", sum(is.na(tf_background$ENTREZID)), "\n")
+print(tf_background$SYMBOL[is.na(tf_background$ENTREZID)])
+
+write.csv(tf_background, "tf_background.csv", row.names = FALSE)
+colSums(tf_background[sapply(tf_background, is.logical)])
+```
+
+## Gene Ontology (clusterProfiler)
+
+Foreground = TFs for the SNPs present in all 4 datasets (`shared_snps`).
+`fg_source` picks which tool's TF calls to use (S4 is the paper's curated per-SNP call;
+`"all"` pools every tool). Background is passed as `universe`.
+
+```{r go-enrichment, message=FALSE, warning=FALSE, fig.width=9, fig.height=6}
+fg_source <- "S4"   # "S4" or "all"
+
+fg_symbols <- if (fg_source == "S4") {
+  clean_tf(s4_disrupted[[3]][s4_disrupted[[1]] %in% shared_snps])
+} else {
+  unique(c(
+    clean_tf(s4_disrupted[[3]][s4_disrupted[[1]] %in% shared_snps]),
+    clean_tf(motifbreakR_249$geneSymbol[motifbreakR_249$SNP_id %in% shared_snps]),
+    clean_tf(snp2tfbs_long$TF_name[snp2tfbs_long$SNP %in% shared_snps]),
+    clean_tf(sempl$TF[sempl$SNP %in% shared_snps])))
+}
+
+to_entrez <- function(sym) unique(tf_background$ENTREZID[tf_background$SYMBOL %in% sym & !is.na(tf_background$ENTREZID)])
+
+fg_entrez <- to_entrez(fg_symbols)
+
+# primary background: S1 expressed TFs (+ any foreground TF not in S1 so fg is always inside the universe)
+bg_s1    <- union(to_entrez(s1_tfs), fg_entrez)
+# sensitivity background: every TF reported by any of the four tools
+bg_tools <- union(tf_background$ENTREZID[tf_background$in_any_tool & !is.na(tf_background$ENTREZID)], fg_entrez)
+
+cat("foreground TFs:", length(fg_entrez), " | S1 background:", length(bg_s1),
+    " | tools background:", length(bg_tools), "\n")
+
+run_go <- function(universe, ont = "BP") {
+  enrichGO(gene = fg_entrez, universe = universe, OrgDb = org.Hs.eg.db,
+           keyType = "ENTREZID", ont = ont, pAdjustMethod = "BH",
+           pvalueCutoff = 0.05, qvalueCutoff = 0.2, readable = TRUE)
+}
+
+go_bp_s1    <- run_go(bg_s1)
+go_bp_tools <- run_go(bg_tools)
+
+head(as.data.frame(go_bp_s1), 15)
+if (!is.null(go_bp_s1) && nrow(as.data.frame(go_bp_s1)) > 0) {
+  dotplot(go_bp_s1, showCategory = 10, title = "GO BP (top 10) - background: expressed TFs")
+}
+if (!is.null(go_bp_tools) && nrow(as.data.frame(go_bp_tools)) > 0) {
+  dotplot(go_bp_tools, showCategory = 10, title = "GO BP (top 10) - background: TFs from all tools")
+}
+
+write.csv(as.data.frame(go_bp_s1),    "GO_BP_background_S1.csv",    row.names = FALSE)
+write.csv(as.data.frame(go_bp_tools), "GO_BP_background_tools.csv", row.names = FALSE)
+```

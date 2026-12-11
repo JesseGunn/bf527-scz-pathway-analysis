@@ -1,0 +1,7 @@
+"gene","SNP","PIP","locus","distance_bp","pathways"
+"EPHA7","rs12190758",0.994,"chr6:92.4-92.4 Mb",801396,"regulation of collateral sprouting; modulation of chemical synaptic transmission; branching morphogenesis of a nerve; regulation of synapse organization; regulation of synapse structure or activity; EPHA-mediated growth cone collapse"
+"HNF1A","rs2649999",0.977,"chr12:120.9-121.2 Mb",35801,"Regulation of gene expression in beta cells"
+"KLHL2","rs7699241",0.943,"chr4:165.3-165.3 Mb",0,"(no annotated term among the selected ones)"
+"AKAP6","rs12883788",0.927,"chr14:32.8-32.8 Mb",0,"regulation of membrane potential"
+"MGAT5","rs12613804",0.887,"chr2:134.1-134.1 Mb",21402,"N-Glycan antennae elongation; N-glycan antennae elongation in the medial/trans-Golgi"
+"KIAA1549","rs10243922",0.806,"chr7:138.9-138.9 Mb",0,"(no annotated term among the selected ones)"

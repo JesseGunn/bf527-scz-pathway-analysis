@@ -1,0 +1,213 @@
+---
+title: "527_FinalAnalysis_GO"
+author: "Jesse Gunn Cheu"
+date: "2026-12-10"
+output: html_document
+---
+
+## GO enrichment of TFs from S4, S5 and S25 (S1 background)
+
+Foreground sets (TFs predicted to be affected by schizophrenia risk SNPs):
+
+- **Disrupted TFs (paper)**: Table S4, disrupted TFs (249 functional SNPs)
+- **motifbreakR (249 SNPs)**: Table S5
+- **motifbreakR (383 SNPs)**: Table S25
+
+Background (`universe`): the S1 expressed TFs. Foreground TFs that are not in S1 are dropped so that
+the foreground is always a subset of the background.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r load-packages, message=FALSE, warning=FALSE}
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+for (pkg in c("readxl", "dplyr", "stringr", "ggplot2", "GOplot")) {
+  if (!requireNamespace(pkg, quietly = TRUE)) install.packages(pkg)
+}
+for (pkg in c("clusterProfiler", "org.Hs.eg.db", "enrichplot")) {
+  if (!requireNamespace(pkg, quietly = TRUE)) BiocManager::install(pkg, update = FALSE, ask = FALSE)
+}
+library(readxl); library(dplyr); library(stringr); library(ggplot2)
+library(clusterProfiler); library(org.Hs.eg.db); library(enrichplot)
+```
+
+## Import
+
+Each sheet has a title in row 1 and a blank row 2, so the header is on row 3 (`skip = 2`).
+
+```{r import, message=FALSE, warning=FALSE}
+supp_file <- "../41380_2026_3566_MOESM2_ESM.xlsx"
+
+read_supp <- function(sheet) {
+  read_excel(supp_file, sheet = sheet, skip = 2) %>%
+    dplyr::select(where(~ !all(is.na(.x)))) %>%
+    dplyr::filter(if_any(everything(), ~ !is.na(.x)))
+}
+
+s1_tfs_raw      <- read_supp("Table S1")
+s4_disrupted    <- read_supp("Table S4") %>% dplyr::select(1:3)
+motifbreakR_249 <- read_supp("Table S5")
+motifbreakR_383 <- read_supp("Table S25")
+
+list(S1 = dim(s1_tfs_raw), S4 = dim(s4_disrupted),
+     S5 = dim(motifbreakR_249), S25 = dim(motifbreakR_383))
+```
+
+## Clean TF names and build the background
+
+Names are split on `/`, `,`, `;`, `_` and `::` (e.g. `MAX/MXI1/VEZF1`, `AHR::ARNT`) and upper-cased
+to match HGNC symbols.
+
+```{r tf-lists, message=FALSE, warning=FALSE}
+clean_tf <- function(x) {
+  x %>% na.omit() %>% as.character() %>%
+    str_split("[/,;_ ]+|::") %>% unlist() %>%
+    str_trim() %>% str_to_upper() %>% .[. != "" & . != "NA"] %>% unique()
+}
+
+# background: S1 expressed TFs
+bg_symbols <- clean_tf(s1_tfs_raw$`TF name`)
+
+# foreground TF lists
+fg_symbols <- list(
+  `Disrupted TFs (paper)`  = clean_tf(s4_disrupted[[3]]),
+  `motifbreakR (249 SNPs)` = clean_tf(motifbreakR_249$geneSymbol),
+  `motifbreakR (383 SNPs)` = clean_tf(motifbreakR_383$geneSymbol)
+)
+
+# symbols -> Entrez IDs
+to_entrez <- function(sym) {
+  m <- bitr(sym, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Hs.eg.db)
+  unique(m$ENTREZID)
+}
+
+bg_entrez <- to_entrez(bg_symbols)
+fg_entrez <- lapply(fg_symbols, function(s) intersect(to_entrez(s), bg_entrez))
+
+# how many TFs go into each analysis
+data.frame(
+  set        = names(fg_symbols),
+  tfs_listed = sapply(fg_symbols, length),
+  in_S1_bg   = sapply(fg_entrez, length),
+  background = length(bg_entrez)
+)
+```
+
+## GO enrichment (biological process)
+
+```{r go, message=FALSE, warning=FALSE}
+run_go <- function(genes, ont = "BP") {
+  enrichGO(gene = genes, universe = bg_entrez, OrgDb = org.Hs.eg.db,
+           keyType = "ENTREZID", ont = ont, pAdjustMethod = "BH",
+           pvalueCutoff = 0.05, qvalueCutoff = 0.2, readable = TRUE)
+}
+
+safe <- function(x) gsub("^_|_$", "", gsub("[^A-Za-z0-9]+", "_", x))  # file-name-safe label
+
+go_results <- lapply(fg_entrez, run_go)
+
+# number of significant terms per set
+sapply(go_results, function(x) nrow(as.data.frame(x)))
+
+# save full tables
+for (n in names(go_results)) {
+  write.csv(as.data.frame(go_results[[n]]), paste0("GO_BP_", safe(n), "_bgS1.csv"), row.names = FALSE)
+}
+```
+
+```{r go-tables}
+for (n in names(go_results)) {
+  cat("\n### ", n, "\n")
+  print(head(as.data.frame(go_results[[n]])[, c("Description", "GeneRatio", "BgRatio", "p.adjust", "Count")], 10))
+}
+```
+
+## Plots
+
+```{r go-plots, message=FALSE, warning=FALSE, fig.width=9, fig.height=6}
+for (n in names(go_results)) {
+  if (nrow(as.data.frame(go_results[[n]])) > 0) {
+    print(dotplot(go_results[[n]], showCategory = 10,
+                  title = paste0("GO BP (top 10) - ", n)))
+  } else {
+    cat(n, ": no terms with p.adjust < 0.05\n")
+  }
+}
+```
+
+## Side-by-side comparison
+
+```{r go-compare, message=FALSE, warning=FALSE, fig.width=10, fig.height=7}
+cmp <- compareCluster(geneClusters = fg_entrez, fun = "enrichGO",
+                      universe = bg_entrez, OrgDb = org.Hs.eg.db, keyType = "ENTREZID",
+                      ont = "BP", pAdjustMethod = "BH",
+                      pvalueCutoff = 0.05, qvalueCutoff = 0.2)
+
+if (!is.null(cmp) && nrow(as.data.frame(cmp)) > 0) {
+  dotplot(cmp, showCategory = 10, title = "GO BP (top 10 per source): paper / motifbreakR 249 / motifbreakR 383")
+} else {
+  cat("No shared significant terms to compare.\n")
+}
+```
+
+## Chord plots (TF - GO term)
+
+The TF lists have no per-gene log fold change, so the colour scale is the **log2 fold enrichment**
+of the GO terms from `enrichGO` (`log2((GeneRatio) / (BgRatio))`). Each TF is coloured by the mean
+log2 fold enrichment of the displayed terms it belongs to. Redundant terms are collapsed with
+`simplify()`, the top terms by adjusted p-value are shown, and only the TFs in the most displayed terms are drawn.
+
+```{r chord, message=FALSE, warning=FALSE, fig.width=11, fig.height=11}
+library(GOplot)
+
+ratio <- function(x) sapply(strsplit(x, "/"), function(v) as.numeric(v[1]) / as.numeric(v[2]))
+
+make_chord <- function(go, name, n_terms = 10, n_genes = 30) {
+  df <- as.data.frame(go)
+  if (nrow(df) == 0) { cat(name, ": no significant terms, no chord plot\n"); return(invisible(NULL)) }
+
+  # collapse redundant terms; fall back to the unsimplified result if simplify fails
+  simp <- tryCatch(clusterProfiler::simplify(go, cutoff = 0.7, by = "p.adjust", select_fun = min),
+                   error = function(e) go)
+  df <- as.data.frame(simp)
+  df <- df[order(df$p.adjust), ][seq_len(min(n_terms, nrow(df))), ]
+  df$log2FE <- log2(ratio(df$GeneRatio) / ratio(df$BgRatio))
+
+  term_genes <- strsplit(df$geneID, "/")
+  names(term_genes) <- stringr::str_trunc(df$Description, 40)
+  genes <- unique(unlist(term_genes))
+
+  # GOChord needs at least 2 terms and 2 genes
+  if (length(term_genes) < 2 || length(genes) < 2) {
+    cat(name, ": fewer than 2 terms or TFs, no chord plot\n"); return(invisible(NULL))
+  }
+
+  # TF x term membership matrix
+  m <- sapply(term_genes, function(g) as.integer(genes %in% g))
+  m <- matrix(m, nrow = length(genes), dimnames = list(genes, names(term_genes)))
+  keep <- order(-rowSums(m))[seq_len(min(n_genes, length(genes)))]
+  m <- m[keep, , drop = FALSE]
+
+  # colour value per TF: mean log2FE of its displayed terms
+  logFC <- apply(m, 1, function(r) mean(df$log2FE[r == 1]))
+  chord <- data.frame(m, logFC = logFC, check.names = FALSE)
+
+  # GOChord(lfc.col = c(high, mid, low)). Its built-in fill scale breaks with ggplot2 >= 4
+  # ("`breaks` and `labels` have different lengths"), so it is replaced by an equivalent one.
+  GOChord(chord, space = 0.02, gene.order = "logFC", gene.space = 0.25, gene.size = 4,
+          lfc.col = c("firebrick3", "white", "royalblue3"),
+          title = paste0(name, " - TFs vs GO terms (colour = log2 fold enrichment)")) +
+    scale_fill_gradient2("log2 fold enrichment", low = "royalblue3", mid = "white",
+                         high = "firebrick3", midpoint = median(logFC),
+                         guide = guide_colorbar(title.position = "top", title.hjust = 0.5))
+}
+
+for (n in names(go_results)) {
+  p <- make_chord(go_results[[n]], n)
+  if (!is.null(p)) {
+    print(p)
+    ggsave(paste0("chord_", safe(n), ".png"), p, width = 11, height = 11, dpi = 150)
+  }
+}
+```

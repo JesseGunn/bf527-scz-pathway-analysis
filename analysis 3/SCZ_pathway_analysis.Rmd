@@ -1,0 +1,681 @@
+---
+title: "Pathway analysis of schizophrenia candidate SNPs"
+author: "Jesse Gunn Cheu"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center", dpi = 110)
+set.seed(527)
+dir.create("figures", showWarnings = FALSE)
+```
+
+Supplementary tables used (`41380_2026_3566_MOESM2_ESM.xlsx`, in this folder):
+
+| Table | Content |
+|---|---|
+| S25 | motifbreakR candidate SNPs (383 SNPs, 86 loci) |
+| S26 | CARMA causal SNPs (6 SNPs, PIP >= 0.8) |
+| S27 | SNPs that are single-cell eQTLs |
+| S28 | SNPs within single-cell cis-regulatory elements (scCREs) |
+
+```{r packages}
+# Set the CRAN mirror and make sure BiocManager (needed for Bioconductor packages) is available
+options(repos = c(CRAN = "https://cloud.r-project.org"))
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+
+# Packages grouped by where they come from: CRAN (general tools) and Bioconductor (genomics tools)
+cran_pkgs <- c("readxl", "dplyr", "tidyr", "stringr", "ggplot2", "tibble", "httr", "jsonlite",
+               "circlize", "ggraph", "knitr")
+bioc_pkgs <- c("clusterProfiler", "ReactomePA", "reactome.db", "org.Hs.eg.db", "enrichplot",
+               "ComplexHeatmap", "GenomicRanges", "GenomeInfoDb", "GenomicFeatures", "GO.db",
+               "TxDb.Hsapiens.UCSC.hg38.knownGene")
+
+# Install only the packages that are missing, so re-running the document is fast
+for (p in cran_pkgs) if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+for (p in bioc_pkgs) if (!requireNamespace(p, quietly = TRUE)) BiocManager::install(p, update = FALSE, ask = FALSE)
+
+# Load the packages used below (startup messages hidden to keep the report clean)
+suppressPackageStartupMessages({
+  library(readxl); library(dplyr); library(tidyr); library(stringr); library(ggplot2)
+  library(clusterProfiler); library(ReactomePA); library(org.Hs.eg.db); library(enrichplot)
+  library(ComplexHeatmap); library(circlize); library(GenomicRanges); library(GenomeInfoDb)
+  library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+})
+
+# Okabe-Ito colour-blind-safe palette
+col_carma <- "#D55E00"   # CARMA genes: always this colour
+col_other <- "#0072B2"   # motifbreakR-only genes
+col_gray  <- "#999999"
+```
+
+# 1. Inspect every sheet
+
+Each sheet has a title in row 1; the header row is detected automatically (first row after the title with at
+least two filled cells), and empty columns are dropped.
+
+```{r inspect}
+supp_file <- "41380_2026_3566_MOESM2_ESM.xlsx"
+
+# read_sheet(): reads one sheet whose first row is a title, not a header.
+read_sheet <- function(sheet) {
+  # 1. Peek at the first 6 rows (no header assumed) to find where the column names are
+  top <- read_excel(supp_file, sheet = sheet, col_names = FALSE, n_max = 6,
+                    col_types = "text", .name_repair = "minimal")
+  # 2. The header is the first row after the title (row >= 2) with at least 2 filled cells
+  hdr <- which(rowSums(!is.na(top)) >= 2)
+  hdr <- hdr[hdr >= 2][1]
+  # 3. Re-read the sheet, skipping the title rows so the header row becomes the column names
+  d <- suppressMessages(read_excel(supp_file, sheet = sheet, skip = hdr - 1, .name_repair = "minimal"))
+  # 4. Drop unnamed columns and columns that are entirely empty
+  d <- d[, !is.na(names(d)) & names(d) != "" & !sapply(d, function(x) all(is.na(x))), drop = FALSE]
+  # 5. Drop completely empty rows
+  d <- d[rowSums(!is.na(d)) > 0, , drop = FALSE]
+  # Keep the sheet title and header row position as attributes for the summary table
+  attr(d, "title") <- as.character(top[[1]][1])
+  attr(d, "header_row") <- hdr
+  d
+}
+
+# Read every sheet into a named list of data frames, then summarise them in one table
+sheets <- excel_sheets(supp_file)
+tabs <- setNames(lapply(sheets, read_sheet), sheets)
+
+summary_tbl <- data.frame(
+  sheet      = sheets,
+  header_row = sapply(tabs, attr, "header_row"),
+  rows       = sapply(tabs, nrow),
+  cols       = sapply(tabs, ncol),
+  columns    = sapply(tabs, function(d) str_trunc(paste(names(d), collapse = " | "), 90)),
+  row.names  = NULL
+)
+knitr::kable(summary_tbl, caption = "All sheets in the workbook (header row = Excel row of column names)")
+```
+
+```{r key-tables}
+# Pull out the four tables of interest and preview the first 3 rows of each
+s25 <- tabs[["Table S25"]]; s26 <- tabs[["Table S26"]]
+s27 <- tabs[["Table S27"]]; s28 <- tabs[["Table S28"]]
+for (n in c("Table S25", "Table S26", "Table S27", "Table S28")) {
+  cat("\n", attr(tabs[[n]], "title"), "\n", sep = "")
+  print(head(as.data.frame(tabs[[n]]), 3), row.names = FALSE)
+}
+```
+
+**Columns chosen**
+
+```{r columns-chosen}
+data.frame(
+  table  = c("S25", "S26", "S27", "S28"),
+  SNP_ID = c("SNP_id", "RSID", "SNPs", "SNP"),
+  gene   = c("none (`geneSymbol` is the disrupted TF, not a SNP-to-gene link; not used)",
+             "none", "none (cell-type presence flags only)", "none (cell-type presence flags only)"),
+  locus  = c("none (derived below)", "none (derived below; CHR/BP are GRCh37)", "none", "none"),
+  PIP    = c("-", "PIP", "-", "-")
+) %>% knitr::kable()
+```
+
+# 2. SNP-to-gene table
+
+Priority rules: (a) a gene assigned in S27, (b) any gene / nearest-gene column in S25 / S26.
+**Neither exists** (see above; S27/S28 are 0/1 matrices over cell types, S25's `geneSymbol` is a TF, S26 has
+only `CHR`/`BP`). As agreed, genes are therefore **computed**: each SNP is assigned to its nearest
+protein-coding gene (distance 0 if inside a gene). Every mapping is labelled with its source.
+
+* Coordinates: Ensembl REST `variation/human` (dbSNP rsIDs, **GRCh38**), cached in
+  `snp_coordinates_GRCh38.csv` so re-rendering works offline.
+* Genes: `TxDb.Hsapiens.UCSC.hg38.knownGene`, protein-coding only (`org.Hs.eg.db` GENETYPE).
+
+```{r coordinates}
+# All unique rsIDs across the four tables (the ID column has a different name in each table)
+snp_ids <- unique(c(s25$SNP_id, s26$RSID, s27$SNPs, s28$SNP))
+coord_file <- "snp_coordinates_GRCh38.csv"   # cache so the web lookup only happens once
+
+# fetch_coords(): ask the Ensembl REST API for the GRCh38 chromosome and position of each rsID
+fetch_coords <- function(ids) {
+  out <- list()
+  # The API accepts limited batch sizes, so query 150 rsIDs at a time
+  for (ch in split(ids, ceiling(seq_along(ids) / 150))) {
+    r <- httr::POST("https://rest.ensembl.org/variation/human", httr::content_type_json(), httr::accept_json(),
+                    body = jsonlite::toJSON(list(ids = ch), auto_unbox = TRUE), httr::timeout(120))
+    httr::stop_for_status(r)
+    j <- jsonlite::fromJSON(httr::content(r, "text", encoding = "UTF-8"), simplifyVector = FALSE)
+    for (n in names(j)) {
+      # Keep only the GRCh38 mapping on a standard chromosome (1-22, X, Y), not patches/alt contigs
+      m <- Filter(function(x) x$assembly_name == "GRCh38" && x$coord_system == "chromosome" &&
+                    grepl("^([0-9]+|X|Y)$", x$seq_region_name), j[[n]]$mappings)
+      out[[n]] <- data.frame(rsid = n, chr = if (length(m)) m[[1]]$seq_region_name else NA_character_,
+                             pos = if (length(m)) m[[1]]$start else NA_integer_)
+    }
+  }
+  bind_rows(out)
+}
+
+# Use the cached file if it covers every SNP; otherwise query Ensembl (needs internet)
+if (file.exists(coord_file)) {
+  coords <- read.csv(coord_file, colClasses = c(chr = "character"))
+  if (!all(snp_ids %in% coords$rsid)) coords <- fetch_coords(snp_ids)
+} else coords <- fetch_coords(snp_ids)
+write.csv(coords, coord_file, row.names = FALSE)
+
+# Sanity check: how many SNPs received coordinates
+cat("SNPs requested:", length(snp_ids), "| with GRCh38 coordinates:", sum(!is.na(coords$pos)), "\n")
+
+# S26 positions are not GRCh38 -> compare to confirm (a non-zero difference means a different genome build)
+chk <- inner_join(s26 %>% transmute(rsid = RSID, S26_BP = BP), coords, by = "rsid")
+chk$GRCh38_minus_S26 <- chk$pos - chk$S26_BP
+knitr::kable(chk, caption = "S26 positions vs Ensembl GRCh38 (differences show S26 is on an older build, so GRCh38 coordinates from the rsIDs are used throughout)")
+```
+
+```{r nearest-gene}
+# --- Build the gene annotation set -------------------------------------------------
+txdb <- TxDb.Hsapiens.UCSC.hg38.knownGene
+g <- genes(txdb)                                   # gene_id = Entrez
+g <- keepStandardChromosomes(g, pruning.mode = "coarse")   # drop alt/patch contigs
+# Look up each gene's type and keep protein-coding genes only
+gtype <- mapIds(org.Hs.eg.db, keys = names(g), column = "GENETYPE", keytype = "ENTREZID", multiVals = "first")
+g <- g[!is.na(gtype) & gtype == "protein-coding"]
+# Attach readable gene symbols (and drop genes without one)
+g$symbol <- mapIds(org.Hs.eg.db, keys = names(g), column = "SYMBOL", keytype = "ENTREZID", multiVals = "first")
+g <- g[!is.na(g$symbol)]
+
+# --- Find the nearest gene for every SNP --------------------------------------------
+# Turn each SNP into a 1-bp genomic range ("chr" prefix matches the TxDb naming)
+cc <- coords[!is.na(coords$pos), ]
+snp_gr <- GRanges(paste0("chr", cc$chr), IRanges(cc$pos, cc$pos), rsid = cc$rsid)
+nn <- nearest(snp_gr, g)                           # index of the nearest gene; ties -> first gene returned
+# Result table: one row per SNP with its gene and distance (0 bp = SNP lies inside the gene)
+snp_gene <- data.frame(
+  SNP = cc$rsid, chr = cc$chr, pos_GRCh38 = cc$pos,
+  gene = g$symbol[nn], entrez = names(g)[nn],
+  distance_bp = as.integer(distance(snp_gr, g[nn])),
+  gene_source = "nearest protein-coding gene (computed; TxDb hg38 knownGene)",
+  stringsAsFactors = FALSE
+)
+
+# Flag which supplementary tables each SNP appears in, and add the CARMA posterior inclusion probability (PIP)
+carma_pip <- setNames(s26$PIP, s26$RSID)
+snp_gene <- snp_gene %>% mutate(
+  in_S25 = SNP %in% s25$SNP_id, in_S26 = SNP %in% s26$RSID,
+  in_S27 = SNP %in% s27$SNPs,   in_S28 = SNP %in% s28$SNP,
+  PIP = unname(carma_pip[SNP])
+)
+
+# locus = candidate SNPs (S25 + S26) of one chromosome closer than 500 kb to the next one
+# Step by step: sort SNPs by position within each chromosome; start a new locus number whenever the gap to the
+# previous SNP exceeds 500,000 bp (cumsum of the "gap > 5e5" flags); then label each locus by its span.
+cand <- snp_gene %>% filter(in_S25 | in_S26) %>% arrange(chr, pos_GRCh38) %>%
+  group_by(chr) %>% mutate(locus_n = cumsum(c(1, diff(pos_GRCh38) > 5e5))) %>% ungroup() %>%
+  group_by(chr, locus_n) %>%
+  mutate(locus = sprintf("chr%s:%.1f-%.1f Mb", chr, min(pos_GRCh38) / 1e6, max(pos_GRCh38) / 1e6)) %>%
+  ungroup()
+snp_gene$locus <- cand$locus[match(snp_gene$SNP, cand$SNP)]   # copy locus labels back to the full table
+
+# Summary checks printed in the report (loci count vs paper, mapping success, distances)
+cat("Loci derived (500 kb merge) from S25 SNPs:", n_distinct(snp_gene$locus[snp_gene$in_S25]),
+    "(paper reports 86); S25 + S26:", n_distinct(snp_gene$locus[!is.na(snp_gene$locus)]), "\n")
+cat("SNPs mapped to a gene:", sum(!is.na(snp_gene$gene)), "of", nrow(snp_gene), "\n")
+cat("S25:", sum(snp_gene$in_S25 & !is.na(snp_gene$gene)), "of", sum(snp_gene$in_S25),
+    "| S26:", sum(snp_gene$in_S26 & !is.na(snp_gene$gene)), "of", sum(snp_gene$in_S26),
+    "| S27:", sum(snp_gene$in_S27 & !is.na(snp_gene$gene)), "of", sum(snp_gene$in_S27), "\n")
+cat("Median distance to gene (bp):", median(snp_gene$distance_bp),
+    "| SNPs inside a gene:", sum(snp_gene$distance_bp == 0), "\n")
+write.csv(snp_gene, "snp_to_gene_table.csv", row.names = FALSE)
+head(snp_gene, 8) %>% knitr::kable()
+```
+
+# 3. Gene sets
+
+* **All motifbreakR genes**: genes mapped from S25 SNPs (S27 SNPs are a subset of S25).
+* **CARMA genes**: genes mapped from the 6 S26 SNPs, flagged `causal`.
+* A gene reached by both a CARMA SNP and a motifbreakR SNP is classed **CARMA** (the stronger evidence), and the
+  column `also_motifbreakR` records that it is also a motifbreakR gene.
+
+```{r gene-sets}
+# Foreground SNPs = those in S25, S26 or S27 that were mapped to a gene
+fg_snps <- snp_gene %>% filter(in_S25 | in_S26 | in_S27, !is.na(gene))
+
+# Collapse to one row per gene: how many SNPs hit it, which ones, and whether CARMA / motifbreakR support it
+gene_tbl <- fg_snps %>% group_by(gene, entrez) %>%
+  summarise(n_SNPs = n(), SNPs = paste(SNP, collapse = ", "),
+            is_carma = any(in_S26), also_motifbreakR = any(in_S25 | in_S27),
+            .groups = "drop") %>%
+  mutate(class = ifelse(is_carma, "CARMA (causal)", "motifbreakR-only"))
+
+# Vectors of CARMA gene symbols / Entrez IDs, reused throughout the document
+carma_genes <- gene_tbl$gene[gene_tbl$is_carma]
+carma_entrez <- gene_tbl$entrez[gene_tbl$is_carma]
+cat("Foreground genes (S25-S27):", nrow(gene_tbl), "\n")
+cat("  motifbreakR genes:", sum(gene_tbl$also_motifbreakR), "\n")
+cat("  CARMA genes:", length(carma_genes), "->", paste(carma_genes, collapse = ", "), "\n")
+cat("  genes in both sets (classed CARMA):", sum(gene_tbl$is_carma & gene_tbl$also_motifbreakR), "\n")
+```
+
+# 4. Enrichment (GO BP and Reactome)
+
+* **Foreground**: all genes mapped from S25-S27 SNPs (`r nrow(gene_tbl)` genes).
+* **Background (universe)**: all protein-coding genes with an Entrez ID in the TxDb gene set used for the
+  nearest-gene assignment (`r length(g)` genes), because every SNP was assigned to one of these.
+* BH-adjusted p < 0.05, applied separately within GO BP and within Reactome. Minimum / maximum term size 10 / 500.
+* Tests were run with the cutoff relaxed to 1 so that membership of every term is available for the heatmap
+  and CARMA annotation; significance is applied afterwards.
+
+```{r enrichment}
+universe <- names(g)       # background: all protein-coding genes (Entrez IDs)
+fg <- gene_tbl$entrez      # foreground: genes near the candidate SNPs
+
+# Over-representation test (hypergeometric) for GO Biological Process; cutoffs of 1 keep every tested term
+go_all <- enrichGO(fg, OrgDb = org.Hs.eg.db, keyType = "ENTREZID", ont = "BP", universe = universe,
+                   pAdjustMethod = "BH", pvalueCutoff = 1, qvalueCutoff = 1,
+                   minGSSize = 10, maxGSSize = 500, readable = TRUE)
+# Same test against Reactome pathways
+re_all <- enrichPathway(fg, organism = "human", universe = universe, pAdjustMethod = "BH",
+                        pvalueCutoff = 1, qvalueCutoff = 1, minGSSize = 10, maxGSSize = 500, readable = TRUE)
+
+# std(): convert an enrichment result to a plain data frame with the same columns and a "source" label
+std <- function(er, src) {
+  d <- as.data.frame(er); d$source <- src
+  d[, c("source", "ID", "Description", "GeneRatio", "BgRatio", "pvalue", "p.adjust", "qvalue", "geneID", "Count")]
+}
+# ratio(): turn a "k/n" string such as "12/102" into the number 0.118
+ratio <- function(x) sapply(strsplit(x, "/"), function(v) as.numeric(v[1]) / as.numeric(v[2]))
+
+# Combine both databases into one table, then keep terms with BH-adjusted p < 0.05, best first
+all_terms <- rbind(std(go_all, "GO BP"), std(re_all, "Reactome")) %>% mutate(GeneRatioNum = ratio(GeneRatio))
+sig_terms <- all_terms %>% filter(p.adjust < 0.05) %>% arrange(p.adjust)
+
+cat("Terms tested: GO BP", nrow(as.data.frame(go_all)), "| Reactome", nrow(as.data.frame(re_all)), "\n")
+cat("Significant (BH p < 0.05): GO BP", sum(sig_terms$source == "GO BP"),
+    "| Reactome", sum(sig_terms$source == "Reactome"), "\n")
+
+# if nothing is significant, plots fall back to the top terms by p-value and say so
+fallback <- nrow(sig_terms) == 0
+plot_terms <- if (!fallback) head(sig_terms, 15) else head(all_terms %>% arrange(pvalue), 15)
+sig_tag <- if (fallback) " [NO term passed BH p < 0.05: top by raw p shown]" else ""
+knitr::kable(plot_terms %>% dplyr::select(source, Description, GeneRatio, BgRatio, p.adjust, Count) %>% mutate(p.adjust = signif(p.adjust, 3)),
+             caption = paste0("Top terms", sig_tag))
+```
+
+```{r carma-set-note}
+cat("The CARMA set has ", length(carma_genes), " genes - far too few for its own enrichment test.\n",
+    "Instead the CARMA genes are annotated directly with the GO BP / Reactome terms they belong to ",
+    "(terms taken from the foreground analysis above, which holds the full gene membership of each term).\n", sep = "")
+```
+
+# 5. Plots
+
+```{r helpers}
+# save_gg(): save a ggplot as PNG and PDF in figures/ ; save_base(): same for base/circlize/ComplexHeatmap plots
+# (a plotting function is passed in and drawn once per file format)
+save_gg <- function(p, name, w, h) {
+  ggsave(file.path("figures", paste0(name, ".png")), p, width = w, height = h, dpi = 150, bg = "white")
+  ggsave(file.path("figures", paste0(name, ".pdf")), p, width = w, height = h)
+}
+save_base <- function(fn, name, w, h) {
+  png(file.path("figures", paste0(name, ".png")), width = w, height = h, units = "in", res = 150, bg = "white"); fn(); dev.off()
+  pdf(file.path("figures", paste0(name, ".pdf")), width = w, height = h); fn(); dev.off()
+}
+# has_carma(): TRUE for each term whose gene list ("A/B/C" string) contains at least one CARMA gene
+has_carma <- function(geneID) sapply(strsplit(geneID, "/"), function(x) any(x %in% carma_genes))
+```
+
+## 5.1 Dot plot of the top 15 terms
+
+Terms marked with an asterisk (*) contain at least one CARMA gene. Dot size = gene count, colour = BH-adjusted p.
+
+```{r dotplot, fig.width=10, fig.height=7}
+# Prepare labels: wrap long names and prefix "* " for terms containing a CARMA gene
+dp <- plot_terms %>%
+  mutate(carma = has_carma(geneID),
+         label = paste0(ifelse(carma, "* ", ""), str_wrap(Description, 55)))
+# Order terms within each database by gene ratio so the plot reads top-to-bottom
+dp$label <- factor(dp$label, levels = unique(dp$label[order(dp$source, -dp$GeneRatioNum)]))
+
+# x = gene ratio, size = gene count, colour = adjusted p; one panel per database
+p_dot <- ggplot(dp, aes(GeneRatioNum, label, size = Count, colour = p.adjust)) +
+  geom_point() +
+  facet_grid(source ~ ., scales = "free_y", space = "free_y") +
+  scale_colour_viridis_c(option = "D", direction = -1, name = "adj. p") +
+  scale_size_continuous(name = "Gene count", range = c(2, 8)) +
+  labs(x = "Gene ratio", y = NULL,
+       title = paste0("Top enriched terms: genes near candidate SNPs", sig_tag),
+       caption = "* = term contains at least one CARMA gene") +
+  theme_bw(base_size = 11) + theme(panel.grid.minor = element_blank())
+print(p_dot)
+save_gg(p_dot, "dotplot_top15", 10, 7)
+```
+
+## 5.2 Gene-concept network: CARMA genes and their pathways
+
+Choosing the pathways for the CARMA genes: all terms that contain at least one CARMA gene are ranked by the
+foreground enrichment p-value, redundant GO terms are removed with `simplify()` (cutoff 0.7), and the top
+6 GO BP + 4 Reactome terms are kept (10 in total). These are **annotations of the CARMA genes, not
+significance claims**.
+
+```{r carma-terms}
+# carma_hit(): add a TRUE/FALSE column "hit" marking terms that contain a CARMA gene
+carma_hit <- function(er) {
+  d <- er@result
+  d$hit <- has_carma(d$geneID)
+  d
+}
+
+# GO: restrict to terms with a CARMA gene, keep the 150 best, simplify
+go_c <- go_all
+r <- carma_hit(go_all); r <- r[r$hit, ]; r <- r[order(r$p.adjust), ]; r <- head(r, 150)
+go_c@result <- r[, setdiff(names(r), "hit")]
+go_c_simp <- tryCatch(clusterProfiler::simplify(go_c, cutoff = 0.7, by = "p.adjust", select_fun = min),
+                      error = function(e) { message("simplify failed: ", e$message); go_c })
+go_pick <- head(go_c_simp@result[order(go_c_simp@result$p.adjust), ], 6)
+
+# Reactome: same idea, but no simplification is needed; keep the 4 best terms
+r2 <- carma_hit(re_all); r2 <- r2[r2$hit, ]; r2 <- r2[order(r2$p.adjust), ]
+re_pick <- head(r2[, setdiff(names(r2), "hit")], 4)
+
+# fill to 10 if one database is short
+n_missing <- 10 - nrow(go_pick) - nrow(re_pick)
+if (n_missing > 0 && nrow(go_c_simp@result) > nrow(go_pick)) {
+  extra <- go_c_simp@result[order(go_c_simp@result$p.adjust), ]
+  extra <- extra[!extra$ID %in% go_pick$ID, ]
+  go_pick <- rbind(go_pick, head(extra, n_missing))
+}
+
+# Combine the GO and Reactome picks and record which CARMA genes belong to each selected term
+carma_terms <- rbind(
+  data.frame(source = "GO BP",    go_pick[, c("ID", "Description", "pvalue", "p.adjust", "geneID")], stringsAsFactors = FALSE),
+  data.frame(source = "Reactome", re_pick[, c("ID", "Description", "pvalue", "p.adjust", "geneID")], stringsAsFactors = FALSE)
+)
+rownames(carma_terms) <- NULL
+carma_terms$carma_genes <- sapply(strsplit(carma_terms$geneID, "/"), function(x) paste(intersect(x, carma_genes), collapse = ", "))
+knitr::kable(carma_terms %>% dplyr::select(source, Description, p.adjust, carma_genes) %>% mutate(p.adjust = signif(p.adjust, 3)),
+             caption = "Terms selected for the CARMA genes (GO terms simplified)")
+```
+
+```{r cnet, fig.width=11, fig.height=9, message=TRUE}
+# cnetplot() needs an enrichResult object, so build one by hand that holds only the chosen terms and,
+# within each term, only the CARMA genes (the other genes are removed from the geneID strings).
+er_c <- go_all
+rc <- carma_terms
+rc$geneID <- sapply(strsplit(rc$geneID, "/"), function(x) paste(intersect(x, carma_genes), collapse = "/"))
+rc$Count <- lengths(strsplit(rc$geneID, "/"))
+cols <- c("ID", "Description", "GeneRatio", "BgRatio", "pvalue", "p.adjust", "qvalue", "geneID", "Count")
+rc_full <- merge(rc[, c("ID", "geneID", "Count")], all_terms[, setdiff(cols, c("geneID", "Count"))], by = "ID")
+rc_full <- rc_full[, cols]
+rc_full <- rc_full[match(carma_terms$ID, rc_full$ID), ]
+rownames(rc_full) <- rc_full$ID
+er_c@result <- rc_full
+er_c@gene <- carma_entrez
+er_c@pvalueCutoff <- 1
+
+# Draw the network; tryCatch prevents a plotting error from stopping the whole document
+p_cnet <- tryCatch(
+  cnetplot(er_c, showCategory = nrow(rc_full), node_label = "all",
+           color_category = col_gray, color_item = col_carma, size_category = 1.2, size_item = 1.6) +
+    labs(title = "CARMA genes (orange) and their GO BP / Reactome terms (gray)"),
+  error = function(e) { message("cnetplot failed: ", e$message); NULL })
+
+if (!is.null(p_cnet)) { print(p_cnet); save_gg(p_cnet, "cnetplot_carma", 11, 9) }
+```
+
+## 5.2b Gene-concept network: motifbreakR genes and their pathways
+
+The same kind of network for the motifbreakR genes. Here the terms are the **significant** GO BP terms
+(BH p < 0.05) from the foreground test, with redundant terms removed by `simplify()` (cutoff 0.7); the top 10
+by adjusted p-value are drawn. Only motifbreakR genes are shown as nodes.
+
+```{r cnet-motifbreakR, fig.width=13, fig.height=11, message=TRUE}
+# motifbreakR genes = genes reached by an S25/S27 SNP
+mb_genes <- gene_tbl$gene[gene_tbl$also_motifbreakR]
+
+# Start from the full GO result, keep significant terms, and remove redundant (similar) terms
+go_m <- go_all
+go_m@result <- go_all@result[go_all@result$p.adjust < 0.05, ]
+go_m_simp <- tryCatch(clusterProfiler::simplify(go_m, cutoff = 0.7, by = "p.adjust", select_fun = min),
+                      error = function(e) { message("simplify failed: ", e$message); go_m })
+mb_res <- head(go_m_simp@result[order(go_m_simp@result$p.adjust), ], 10)
+
+# Keep only motifbreakR genes inside each term's gene list, and recount
+mb_res$geneID <- sapply(strsplit(mb_res$geneID, "/"), function(x) paste(intersect(x, mb_genes), collapse = "/"))
+mb_res$Count <- lengths(strsplit(mb_res$geneID, "/"))
+
+# Build an enrichResult holding just these terms so cnetplot can draw it
+er_m <- go_all
+er_m@result <- mb_res
+er_m@gene <- gene_tbl$entrez[gene_tbl$also_motifbreakR]
+er_m@pvalueCutoff <- 1
+
+p_cnet_mb <- tryCatch(
+  cnetplot(er_m, showCategory = nrow(mb_res), node_label = "all",
+           color_category = col_gray, color_item = col_other, size_category = 1.2, size_item = 1.2) +
+    labs(title = "motifbreakR genes (blue) and their top 10 significant GO BP terms (gray)"),
+  error = function(e) { message("cnetplot failed: ", e$message); NULL })
+
+if (!is.null(p_cnet_mb)) { print(p_cnet_mb); save_gg(p_cnet_mb, "cnetplot_motifbreakR", 13, 11) }
+```
+
+## 5.3 Enrichment map
+
+Terms are connected when they share genes, so redundant terms cluster together. GO BP terms are used; the
+foreground significant terms if there are at least 5, otherwise the 30 best by p-value.
+
+```{r emap, fig.width=11, fig.height=9, message=TRUE}
+# Choose which GO terms to draw: the significant ones, or (fallback) the 30 smallest raw p-values
+go_df <- go_all@result
+go_sig_ids <- go_df$ID[go_df$p.adjust < 0.05]
+emap_note <- ""
+em <- go_all
+if (length(go_sig_ids) >= 5) {
+  em@result <- go_df[go_df$ID %in% go_sig_ids, ]
+} else {
+  em@result <- head(go_df[order(go_df$pvalue), ], 30)
+  emap_note <- " [fewer than 5 terms passed BH p < 0.05: top 30 by raw p shown]"
+}
+em@pvalueCutoff <- 1
+
+# pairwise_termsim() computes how many genes each pair of terms shares; emapplot() links similar terms
+# and groups them into clusters. If grouped labels fail, fall back to plain term labels.
+p_emap <- tryCatch({
+  em2 <- pairwise_termsim(em)
+  emapplot(em2, showCategory = min(40, nrow(em2@result)), node_label = "group",
+           nCluster = min(8, max(2, nrow(em2@result) %/% 4))) +
+    labs(title = paste0("Enrichment map (GO BP)", emap_note))
+}, error = function(e) {
+  message("emapplot with grouping failed: ", e$message)
+  tryCatch({
+    em2 <- pairwise_termsim(em)
+    emapplot(em2, showCategory = min(40, nrow(em2@result)), node_label = "category", node_label_size = 3) +
+      scale_fill_viridis_c(option = "D", direction = -1, name = "adj. p") +
+      labs(title = paste0("Enrichment map (GO BP)", emap_note))
+  }, error = function(e2) { message("emapplot failed: ", e2$message); NULL })
+})
+if (!is.null(p_emap)) { print(p_emap); save_gg(p_emap, "emapplot", 11, 9) }
+```
+
+## 5.4 Heatmap: genes x top pathways
+
+Rows are the pathways from the dot plot plus the CARMA-gene terms; columns are genes belonging to at least one of
+them (all CARMA genes are always kept). The top bar marks CARMA vs motifbreakR-only genes.
+
+```{r heatmap, fig.width=13, fig.height=8}
+# Rows: dot-plot terms + CARMA terms (duplicates removed)
+hm_terms <- bind_rows(plot_terms %>% dplyr::select(source, ID, Description, geneID),
+                      carma_terms %>% dplyr::select(source, ID, Description, geneID)) %>%
+  distinct(ID, .keep_all = TRUE)
+# membership uses the full foreground membership of each term
+mem <- all_terms %>% filter(ID %in% hm_terms$ID) %>% dplyr::select(ID, geneID) %>% distinct(ID, .keep_all = TRUE)
+hm_terms <- hm_terms %>% dplyr::select(-geneID) %>% left_join(mem, by = "ID")
+
+# Columns: every gene in any of these terms, plus all CARMA genes
+genes_in <- unique(unlist(strsplit(hm_terms$geneID, "/")))
+hm_genes <- union(genes_in, carma_genes)
+# Build a 0/1 matrix (term x gene): 1 if the gene belongs to the term
+mat <- sapply(hm_terms$geneID, function(x) as.integer(hm_genes %in% strsplit(x, "/")[[1]]))
+mat <- t(matrix(mat, nrow = length(hm_genes), dimnames = list(hm_genes, NULL)))
+rownames(mat) <- str_trunc(paste0(hm_terms$Description, " (", ifelse(hm_terms$source == "GO BP", "GO", "R"), ")"), 60)
+rownames(mat) <- make.unique(rownames(mat))
+
+# Colour bar above the columns showing CARMA vs motifbreakR-only genes, then draw the heatmap
+# (rows/columns are clustered so similar terms and genes sit together; CARMA gene names are bold orange)
+gene_class <- ifelse(colnames(mat) %in% carma_genes, "CARMA (causal)", "motifbreakR-only")
+ha <- HeatmapAnnotation(Gene = gene_class, col = list(Gene = c("CARMA (causal)" = col_carma, "motifbreakR-only" = col_other)),
+                        annotation_name_side = "left")
+ht <- Heatmap(mat, name = "member", col = c("0" = "#F2F2F2", "1" = "#222222"),
+              top_annotation = ha, rect_gp = gpar(col = "white", lwd = 0.5),
+              cluster_rows = nrow(mat) > 1, cluster_columns = ncol(mat) > 1,
+              show_row_dend = FALSE, show_column_dend = FALSE,
+              row_names_side = "left", row_names_gp = gpar(fontsize = 8),
+              column_names_gp = gpar(fontsize = 8, col = ifelse(colnames(mat) %in% carma_genes, col_carma, "black"),
+                                     fontface = ifelse(colnames(mat) %in% carma_genes, "bold", "plain")),
+              heatmap_legend_param = list(at = c(0, 1), labels = c("no", "yes"), title = "In term"))
+draw_hm <- function() draw(ht, merge_legend = TRUE)
+draw_hm()
+save_base(draw_hm, "heatmap_genes_pathways", 13, 8)
+```
+
+## 5.5 CARMA genes table
+
+```{r carma-table}
+# One row per CARMA SNP with its gene, PIP, locus, distance, and the selected terms the gene belongs to
+carma_snps <- snp_gene %>% filter(in_S26) %>%
+  dplyr::select(gene, SNP, PIP, locus, distance_bp) %>%
+  left_join(
+    carma_terms %>% dplyr::select(Description, carma_genes) %>%
+      separate_rows(carma_genes, sep = ", ") %>% filter(carma_genes != "") %>%
+      group_by(gene = carma_genes) %>% summarise(pathways = paste(Description, collapse = "; ")),
+    by = "gene") %>%
+  mutate(pathways = ifelse(is.na(pathways), "(no annotated term among the selected ones)", pathways),
+         PIP = round(PIP, 3)) %>%
+  arrange(desc(PIP))
+write.csv(carma_snps, "carma_gene_table.csv", row.names = FALSE)
+knitr::kable(carma_snps, caption = "The 6 CARMA SNPs, their nearest gene and associated pathways")
+```
+
+## 5.6 Chord plot: CARMA genes and pathways
+
+Binary gene x pathway matrix of the CARMA genes and the 10 selected (simplified GO BP / Reactome) terms. Gene
+sectors are coloured by gene, pathway sectors are gray, chords take the colour of their gene.
+
+```{r chord-fns}
+# One colour per CARMA gene (used for its sector and chords)
+carma_cols <- setNames(c("#D55E00", "#7B3294", "#009E73", "#CC79A7", "#E69F00", "#56B4E9")[seq_along(carma_genes)], carma_genes)
+
+# chord_matrix(): gene x term 0/1 matrix; 1 = the gene belongs to the term (uses full term membership)
+chord_matrix <- function(genes) {
+  m <- sapply(carma_terms$ID, function(id) {
+    mem_genes <- strsplit(all_terms$geneID[all_terms$ID == id][1], "/")[[1]]
+    as.integer(genes %in% mem_genes)
+  })
+  m <- matrix(m, nrow = length(genes), dimnames = list(genes, carma_terms$Description))
+  colnames(m) <- make.unique(colnames(m))
+  m
+}
+
+# draw_chord(): circlize chord diagram. Arguments: mat = gene x term matrix; faint = genes drawn in gray;
+# label_cex = text size; wrap = characters per line for term labels; lim = canvas size (room for labels).
+draw_chord <- function(mat, faint = character(0), label_cex = 0.6, wrap = 32, lim = 1.35) {
+  circos.clear()   # reset any previous circlize layout
+  genes <- rownames(mat); terms <- colnames(mat)
+  main_genes <- setdiff(genes, faint)
+  # Sector colours: coloured genes, light gray for faint genes, mid gray for terms
+  grid_col <-c(carma_cols[main_genes], setNames(rep("#E3E3E3", length(faint)), faint),
+                setNames(rep("grey60", length(terms)), terms))
+  # Each chord takes the (semi-transparent) colour of its gene
+  link_col <- matrix(NA_character_, nrow(mat), ncol(mat), dimnames = dimnames(mat))
+  for (gn in genes) {
+    link_col[gn, ] <- if (gn %in% faint) adjustcolor("grey70", 0.35) else adjustcolor(carma_cols[[gn]], 0.7)
+  }
+  # Layout: small gaps between sectors, bigger gaps between the gene block and the term block
+  circos.par(gap.after = c(rep(1, length(genes) - 1), 6, rep(1, length(terms) - 1), 6),
+             canvas.xlim = c(-lim, lim), canvas.ylim = c(-lim, lim), start.degree = 90)
+  chordDiagram(mat, order = c(genes, terms), grid.col = grid_col, col = link_col, transparency = 0,
+               annotationTrack = "grid", preAllocateTracks = list(track.height = 0.28),
+               annotationTrackHeight = mm_h(3), link.sort = TRUE, link.decreasing = TRUE)
+  # Add sector labels in the track reserved above (preAllocateTracks): clockwise text, term names wrapped
+  circos.track(track.index = 1, bg.border = NA, panel.fun = function(x, y) {
+    s <- get.cell.meta.data("sector.index")
+    is_gene <- s %in% genes
+    lab <- if (is_gene) s else str_wrap(s, wrap)
+    cx <- if (is_gene && s %in% faint) label_cex * 0.6 else label_cex
+    circos.text(CELL_META$xcenter, CELL_META$ylim[1] + mm_y(1), lab, facing = "clockwise",
+                niceFacing = TRUE, adj = c(0, 0.5), cex = cx,
+                col = if (is_gene && s %in% faint) "grey60" else "black")
+  })
+  circos.clear()
+}
+```
+
+```{r chord-carma, fig.width=11, fig.height=11, results="asis"}
+# Matrix for the 6 CARMA genes; remember genes with no term, then drop empty rows/columns
+mat_c <- chord_matrix(carma_genes)
+no_terms <- rownames(mat_c)[rowSums(mat_c) == 0]
+mat_c <- mat_c[rowSums(mat_c) > 0, colSums(mat_c) > 0, drop = FALSE]
+
+fn_chord <- function() {
+  par(mar = c(1, 1, 1, 1))
+  draw_chord(mat_c, label_cex = 1.0, wrap = 40, lim = 2.0)
+  title("CARMA genes and their GO BP / Reactome terms", cex.main = 1.1)
+}
+fn_chord()
+save_base(fn_chord, "chord_carma", 11, 11)
+# larger-label version for slides
+fn_chord_slide <- function() { par(mar = c(0, 0, 0, 0)); draw_chord(mat_c, label_cex = 1.3, wrap = 40, lim = 2.6) }
+save_base(fn_chord_slide, "chord_carma_slide", 10, 10)
+if (length(no_terms)) {
+  cat("\n\n*Note: no annotated term among the selected ones for:", paste(no_terms, collapse = ", "), "*\n\n")
+} else cat("\n\n*Note: every CARMA gene has at least one of the selected terms.*\n\n")
+```
+
+### Version 2: other motifbreakR genes as faint gray sectors
+
+The motifbreakR-only genes that belong to the same terms are added as faint gray sectors; CARMA genes stay
+highlighted.
+
+```{r chord-carma-others, fig.width=12, fig.height=12}
+# Add the motifbreakR-only genes, keep only those that share at least one selected term with the CARMA genes
+others <- setdiff(gene_tbl$gene[!gene_tbl$is_carma], character(0))
+mat_o <- chord_matrix(c(carma_genes, others))
+keep_o <- rownames(mat_o) %in% carma_genes | rowSums(mat_o) > 0
+mat_o <- mat_o[keep_o, , drop = FALSE]
+mat_o <- mat_o[rownames(mat_o) %in% carma_genes[carma_genes %in% rownames(mat_c)] |
+                 !rownames(mat_o) %in% carma_genes, , drop = FALSE]
+faint_genes <- setdiff(rownames(mat_o), carma_genes)
+mat_o <- mat_o[, colSums(mat_o) > 0, drop = FALSE]
+mat_o[rownames(mat_o) %in% carma_genes, ] <- mat_o[rownames(mat_o) %in% carma_genes, ] * 6  # widen CARMA chords so their pathway labels do not collide
+
+fn_chord2 <- function() {
+  par(mar = c(1, 1, 1, 1))
+  draw_chord(mat_o, faint = faint_genes, label_cex = 1.0, wrap = 40, lim = 2.1)
+  title("CARMA genes (coloured, chords widened) and other motifbreakR genes (gray) in the same terms", cex.main = 1.1)
+}
+fn_chord2()
+save_base(fn_chord2, "chord_carma_with_motifbreakR", 12, 12)
+```
+
+# 6. Limitations
+
+* **SNP-to-gene mapping is uncertain.** The workbook contains no SNP-to-gene assignment for these SNPs, so genes
+  are the nearest protein-coding gene (computed from GRCh38 coordinates). Nearest gene is frequently not the
+  causal / regulated gene, especially in intergenic regions, in loci with several genes, and for long-range
+  enhancers (see the distance distribution above). Loci are also derived here (500 kb merge) and need not match
+  the 86 loci of the paper.
+* **The CARMA set is very small** (6 SNPs, `r length(carma_genes)` genes). No enrichment test is possible,
+  so these genes are only annotated with terms taken from the larger foreground set; the associated p-values
+  describe the foreground enrichment and say nothing about the CARMA genes on their own. Broad GO terms
+  dominate by construction.
+* **Foreground / background choice matters.** The universe is all protein-coding genes near any SNP position,
+  and the foreground is made of genes near already-selected candidates (many clustered at a few loci), so
+  enrichment can reflect the density of genes in a locus rather than biology.
+* **The candidates are not experimentally validated.** They come from computational predictions (motifbreakR
+  motif disruption, CARMA fine-mapping, scQTL / scCRE overlap) and are hypotheses to test, not established
+  causal variants or genes.
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+```

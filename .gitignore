@@ -1,0 +1,7 @@
+# third-party paper supplement (not redistributed; download from the article)
+*.xlsx
+.Rhistory
+.RData
+.Rproj.user/
+*_cache/
+*_files/
